@@ -40,7 +40,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "PUT_YOUR_BOT_TOKEN_HERE")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "PUT_YOUR_CHAT_ID_HERE")
 PORT = int(os.environ.get("PORT", 10000))  # Render provides PORT automatically
 
-SYMBOLS = ["BTCUSDT", "SOLUSDT", "LTCUSDT"]
+SYMBOLS = ["BTCUSDT"]
 TIMEFRAME = "5m"          # Binance kline interval
 BB_LENGTH = 30             # Bollinger Bands period (SMA length)
 BB_STDDEV = 2              # Standard deviation multiplier
