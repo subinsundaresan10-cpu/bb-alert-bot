@@ -48,7 +48,7 @@ EMA_LENGTH = 200           # EMA trend filter length
 HISTORY_LIMIT = 300        # historical candles to preload (must be > EMA_LENGTH)
 # ================================================
 
-BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
+BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 BINANCE_WS_URL = "wss://stream.binance.com:9443/stream?streams=" + "/".join(
     f"{s.lower()}@kline_{TIMEFRAME}" for s in SYMBOLS
 )
