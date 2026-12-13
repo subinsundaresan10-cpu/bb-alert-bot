@@ -25,7 +25,7 @@ import websocket  # pip package: websocket-client
 # =====================================================================
 # SETTINGS - change only this block
 # =====================================================================
-SYMBOLS = ["BTCUSDT", "SOLUSDT", "LTCUSDT"]
+SYMBOLS = ["BTCUSDT"]
 BB_LENGTH = 29
 BB_STDDEV = 2.0
 EMA_5M = 153            # EMA on the 5m chart
