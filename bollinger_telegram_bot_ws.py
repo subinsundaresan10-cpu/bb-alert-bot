@@ -1,248 +1,521 @@
+#!/usr/bin/env python3
 """
-Bollinger Bands + 200 EMA Telegram Alert Bot (REAL-TIME / WebSocket version)
-------------------------------------------------------------------------------
-Monitors BTCUSDT, SOLUSDT, LTCUSDT on Binance (5m timeframe) using a live
-WebSocket feed, so alerts fire the INSTANT price touches a Bollinger Band
-(no REST polling delay, no waiting for candle close).
+BB + EMA touch alert bot (v2)
 
-Logic:
-  - Price ABOVE 200 EMA + touches LOWER band -> alert (uptrend pullback)
-  - Price BELOW 200 EMA + touches UPPER band -> alert (downtrend pullback)
-  - Only ONE alert per candle (per symbol), no matter how many times it
-    touches the band within that same candle.
+Rules (5m chart):
+  BUY : price above EMA153 (5m) AND above EMA135 (15m) AND price touches lower Bollinger band (29, 2)
+  SELL: price below EMA153 (5m) AND below EMA135 (15m) AND price touches upper Bollinger band (29, 2)
 
-SETUP STEPS:
-1. Create a Telegram bot via @BotFather -> get TOKEN.
-2. Message the bot once, then open:
-   https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates
-   to find your CHAT_ID.
-3. Install requirements:
-   pip install requests pandas numpy websocket-client
-4. Fill in TELEGRAM_TOKEN and TELEGRAM_CHAT_ID below.
-5. Run: python bollinger_telegram_bot_ws.py
-   (Keep it running in background - VPS / nohup / screen recommended for 24x7)
+How it stays fast:  live trade ticks over WebSocket, indicators are updated on every tick.
+How it stays alive: every network call is wrapped, history is retried, and if Binance blocks
+                    this server (HTTP 418/451) the bot switches to OKX data automatically.
 """
-
 import os
 import json
-import threading
+import math
 import time
+import logging
+import threading
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import requests
-import pandas as pd
-from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import websocket  # pip install websocket-client
+import websocket  # pip package: websocket-client
 
-# ============ CONFIG ============
-# On Render: set these as Environment Variables in the dashboard (do NOT
-# hardcode secrets if this repo is public on GitHub).
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "PUT_YOUR_BOT_TOKEN_HERE")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "PUT_YOUR_CHAT_ID_HERE")
-PORT = int(os.environ.get("PORT", 10000))  # Render provides PORT automatically
+# =====================================================================
+# SETTINGS - change only this block
+# =====================================================================
+SYMBOLS = ["BTCUSDT", "SOLUSDT", "LTCUSDT"]
+BB_LENGTH = 29
+BB_STDDEV = 2.0
+EMA_5M = 153            # EMA on the 5m chart
+EMA_15M = 135           # EMA on the 15m chart (trend filter)
+SOURCES = ["binance", "okx"]   # tried in this order, switches automatically on problems
+LOCAL_UTC_OFFSET_HOURS = 5.5   # only for the time shown inside alert messages
+# =====================================================================
 
-SYMBOLS = ["BTCUSDT"]
-TIMEFRAME = "5m"          # Binance kline interval
-BB_LENGTH = 30             # Bollinger Bands period (SMA length)
-BB_STDDEV = 2              # Standard deviation multiplier
-EMA_LENGTH = 200           # EMA trend filter length
-HISTORY_LIMIT = 300        # historical candles to preload (must be > EMA_LENGTH)
-# ================================================
-
-BINANCE_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
-BINANCE_WS_URL = "wss://stream.binance.com:9443/stream?streams=" + "/".join(
-    f"{s.lower()}@kline_{TIMEFRAME}" for s in SYMBOLS
-)
-
-# Per-symbol historical candle DataFrame (closed candles + live-updating last row)
-history = {}
-lock = threading.Lock()
-
-# Per-symbol: open_time of the candle we already alerted for (one alert per candle)
-last_alerted_candle = {symbol: None for symbol in SYMBOLS}
+HISTORY_5M = 1000       # candles loaded at start (EMA needs a long warm-up to be exact)
+HISTORY_15M = 600
+STALE_FEED_SECONDS = 30  # no ticks for this long -> reconnect
+MS5 = 5 * 60 * 1000
+MS15 = 15 * 60 * 1000
 
 
-def send_telegram_message(text: str):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
-    try:
-        resp = requests.post(url, data=payload, timeout=10)
-        if resp.status_code != 200:
-            print(f"[Telegram Error] {resp.status_code}: {resp.text}")
-    except Exception as e:
-        print(f"[Telegram Exception] {e}")
+def env(*names):
+    for n in names:
+        v = os.environ.get(n)
+        if v:
+            return v.strip()
+    return ""
 
 
-def preload_history(symbol: str):
-    """Fetch closed historical candles once at startup so BB(30) and EMA(200) are accurate."""
-    params = {"symbol": symbol, "interval": TIMEFRAME, "limit": HISTORY_LIMIT}
-    resp = requests.get(BINANCE_KLINES_URL, params=params, timeout=10)
-    resp.raise_for_status()
-    data = resp.json()
-    df = pd.DataFrame(data, columns=[
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_asset_volume", "num_trades",
-        "taker_buy_base", "taker_buy_quote", "ignore"
-    ])
-    for col in ["open", "high", "low", "close"]:
-        df[col] = df[col].astype(float)
-    return df[["open_time", "open", "high", "low", "close"]]
+TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = env("TELEGRAM_CHAT_ID", "CHAT_ID")
+NTFY_TOPIC = env("NTFY_TOPIC", "NTFY_CHANNEL")
+PORT = int(os.environ.get("PORT", "10000"))
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bbbot")
+
+lock = threading.RLock()
+STATE = {"start": time.time(), "last_tick": 0.0, "src": None}
 
 
-def calculate_indicators(df: pd.DataFrame):
-    sma = df["close"].rolling(window=BB_LENGTH).mean()
-    std = df["close"].rolling(window=BB_LENGTH).std()
-    upper_band = sma + (std * BB_STDDEV)
-    lower_band = sma - (std * BB_STDDEV)
-    ema200 = df["close"].ewm(span=EMA_LENGTH, adjust=False).mean()
-    return upper_band, lower_band, ema200
+# ---------------------------------------------------------------------
+# per-symbol state
+# ---------------------------------------------------------------------
+class SymState:
+    def __init__(self):
+        self.closed5 = {}      # bucket id -> close  (closed 5m candles)
+        self.closed15 = {}
+        self.ema5 = None       # EMA value after the last CLOSED candle
+        self.ema15 = None
+        self.tail5 = []        # last BB_LENGTH-1 closed 5m closes
+        self.last_k5 = None
+        self.last_k15 = None
+        self.ready = False
+        self.b5 = None         # bucket id of the candle currently forming
+        self.b15 = None
+        self.last_price = None
+        self.last_tick = 0.0
+        self.alerted = {}      # side -> 5m bucket where we already alerted
+        self.dirty = False     # needs a REST refresh of recent candles
+        self.next_refresh = 0.0
+        self.refresh_fails = 0
 
 
-def evaluate(symbol: str):
-    df = history[symbol]
-    upper, lower, ema200 = calculate_indicators(df)
-
-    last_open_time = df["open_time"].iloc[-1]
-    last_high = df["high"].iloc[-1]
-    last_low = df["low"].iloc[-1]
-    last_close = df["close"].iloc[-1]
-    last_upper = upper.iloc[-1]
-    last_lower = lower.iloc[-1]
-    last_ema = ema200.iloc[-1]
-
-    if pd.isna(last_upper) or pd.isna(last_lower) or pd.isna(last_ema):
-        return
-
-    above_ema = last_close > last_ema
-    below_ema = last_close < last_ema
-
-    touched_lower = last_low <= last_lower
-    touched_upper = last_high >= last_upper
-
-    triggered_state = None
-    if above_ema and touched_lower:
-        triggered_state = "lower"
-    elif below_ema and touched_upper:
-        triggered_state = "upper"
-
-    if triggered_state and last_alerted_candle[symbol] != last_open_time:
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        if triggered_state == "lower":
-            msg = (f"🟢 <b>{symbol}</b> — LOWER Band touch (price ABOVE 200 EMA)\n"
-                   f"Price: {last_close:.4f} | Low: {last_low:.4f}\n"
-                   f"Lower Band: {last_lower:.4f}\n"
-                   f"200 EMA: {last_ema:.4f}\n"
-                   f"Timeframe: {TIMEFRAME}\n{now}")
-        else:
-            msg = (f"🔴 <b>{symbol}</b> — UPPER Band touch (price BELOW 200 EMA)\n"
-                   f"Price: {last_close:.4f} | High: {last_high:.4f}\n"
-                   f"Upper Band: {last_upper:.4f}\n"
-                   f"200 EMA: {last_ema:.4f}\n"
-                   f"Timeframe: {TIMEFRAME}\n{now}")
-        print(msg.replace("\n", " | "))
-        send_telegram_message(msg)
-        last_alerted_candle[symbol] = last_open_time
+states = {s: SymState() for s in SYMBOLS}
 
 
-def on_message(ws, message):
-    payload = json.loads(message)
-    data = payload.get("data", {})
-    k = data.get("k")
-    if not k:
-        return
+def ema_last(values, length):
+    a = 2.0 / (length + 1)
+    e = values[0]
+    for v in values[1:]:
+        e = a * v + (1 - a) * e
+    return e
 
-    symbol = data["s"]  # e.g. BTCUSDT
-    open_time = k["t"]
-    candle = {
-        "open_time": open_time,
-        "open": float(k["o"]),
-        "high": float(k["h"]),
-        "low": float(k["l"]),
-        "close": float(k["c"]),
-    }
 
+def recompute(st):
+    for d, keep in ((st.closed5, HISTORY_5M), (st.closed15, HISTORY_15M)):
+        if len(d) > keep + 50:
+            for k in sorted(d)[:-keep]:
+                del d[k]
+    k5 = sorted(st.closed5)
+    k15 = sorted(st.closed15)
+    v5 = [st.closed5[k] for k in k5]
+    v15 = [st.closed15[k] for k in k15]
+    st.ema5 = ema_last(v5, EMA_5M)
+    st.ema15 = ema_last(v15, EMA_15M)
+    st.tail5 = v5[-(BB_LENGTH - 1):]
+    st.last_k5 = k5[-1]
+    st.last_k15 = k15[-1]
+
+
+# ---------------------------------------------------------------------
+# REST history (only used at start and to correct candle closes)
+# ---------------------------------------------------------------------
+BINANCE_REST = ["https://api.binance.com", "https://data-api.binance.vision"]
+
+
+def http_get(url, params, timeout=10):
+    r = requests.get(url, params=params, timeout=timeout,
+                     headers={"User-Agent": "bb-alert-bot/2.0"})
+    r.raise_for_status()
+    return r.json()
+
+
+def okx_inst(sym):
+    return sym[:-4] + "-" + sym[-4:]      # BTCUSDT -> BTC-USDT
+
+
+def fetch_closed(src, sym, tf, limit):
+    """Return {bucket_id: close} for CLOSED candles only."""
+    tf_ms = MS5 if tf == "5m" else MS15
+    now_ms = int(time.time() * 1000)
+    out = {}
+    if src == "binance":
+        last_err = None
+        for base in BINANCE_REST:
+            try:
+                rows = http_get(base + "/api/v3/klines",
+                                {"symbol": sym, "interval": tf, "limit": min(limit, 1000)})
+                for r in rows:
+                    if int(r[6]) < now_ms:                 # close time already passed
+                        out[int(r[0]) // tf_ms] = float(r[4])
+                return out
+            except Exception as e:
+                last_err = e
+        raise last_err
+    if src == "okx":
+        after = None
+        got = 0
+        while got < limit + 1:
+            n = min(300, limit + 1 - got)
+            params = {"instId": okx_inst(sym), "bar": tf, "limit": n}
+            if after:
+                params["after"] = after
+            js = http_get("https://www.okx.com/api/v5/market/candles", params)
+            if js.get("code") != "0":
+                raise RuntimeError("OKX error %s" % js.get("code"))
+            data = js["data"]
+            for r in data:
+                if r[8] == "1":                            # confirmed candle
+                    out[int(r[0]) // tf_ms] = float(r[4])
+            got += len(data)
+            if len(data) < n:
+                break
+            after = data[-1][0]
+            time.sleep(0.15)
+        return out
+    raise ValueError("unknown source " + src)
+
+
+def load_history(src):
+    new = {}
+    for sym in SYMBOLS:
+        c5 = fetch_closed(src, sym, "5m", HISTORY_5M)
+        c15 = fetch_closed(src, sym, "15m", HISTORY_15M)
+        if len(c5) < 3 * EMA_5M or len(c15) < 3 * EMA_15M:
+            raise RuntimeError("not enough history for %s (%d x 5m, %d x 15m)" % (sym, len(c5), len(c15)))
+        new[sym] = (c5, c15)
     with lock:
-        df = history[symbol]
-        if df["open_time"].iloc[-1] == open_time:
-            # same candle still forming -> update last row in place (live tick)
-            df.iloc[-1, df.columns.get_loc("high")] = candle["high"]
-            df.iloc[-1, df.columns.get_loc("low")] = candle["low"]
-            df.iloc[-1, df.columns.get_loc("close")] = candle["close"]
-        else:
-            # new candle started -> append, drop oldest to keep window bounded
-            history[symbol] = pd.concat(
-                [df, pd.DataFrame([candle])], ignore_index=True
-            ).iloc[-HISTORY_LIMIT:].reset_index(drop=True)
-
-        evaluate(symbol)
+        for sym, (c5, c15) in new.items():
+            st = states[sym]
+            st.closed5, st.closed15 = c5, c15
+            recompute(st)
+            st.b5 = st.b15 = None
+            st.last_price = None
+            st.alerted = {}
+            st.dirty = False
+            st.refresh_fails = 0
+            st.ready = True
+    log.info("History loaded from %s for %s", src, ", ".join(SYMBOLS))
 
 
-def on_error(ws, error):
-    print(f"[WebSocket Error] {error}")
-
-
-def on_close(ws, close_status_code, close_msg):
-    print("[WebSocket] Connection closed.")
-
-
-def on_open(ws):
-    print("[WebSocket] Connected. Watching:", ", ".join(SYMBOLS))
-    send_telegram_message(
-        f"✅ Real-time BB(30,2) + 200 EMA alert bot connected.\nWatching: {', '.join(SYMBOLS)}"
-    )
-
-
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    """Minimal HTTP endpoint so Render sees an open port, and UptimeRobot
-    can ping this URL every few minutes to keep the free instance awake."""
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"Bollinger bot is running.")
-
-    def do_HEAD(self):
-        # UptimeRobot (and many uptime monitors) send HEAD requests by
-        # default. Without this, Python's BaseHTTPRequestHandler replies
-        # 501 Not Implemented, which UptimeRobot reports as "Down".
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.end_headers()
-
-    def log_message(self, format, *args):
-        pass  # silence default request logging
-
-
-def start_health_server():
-    server = HTTPServer(("0.0.0.0", PORT), HealthCheckHandler)
-    print(f"[HealthCheck] Listening on port {PORT}")
-    server.serve_forever()
-
-
-def main():
-    # Start the tiny HTTP server in a background thread (Render requires
-    # a web service to bind to $PORT; also used as the UptimeRobot ping target)
-    threading.Thread(target=start_health_server, daemon=True).start()
-
-    print("Preloading historical candles for accurate BB/EMA...")
-    for symbol in SYMBOLS:
-        history[symbol] = preload_history(symbol)
-        print(f"  {symbol}: {len(history[symbol])} candles loaded")
-
-    print(f"Connecting to Binance WebSocket ({TIMEFRAME} klines)...")
-    ws = websocket.WebSocketApp(
-        BINANCE_WS_URL,
-        on_open=on_open,
-        on_message=on_message,
-        on_error=on_error,
-        on_close=on_close,
-    )
-    # ping_interval keeps the connection alive; auto-reconnect loop below
+def refresher():
+    """Corrects recent candle closes from REST shortly after each candle closes."""
     while True:
+        time.sleep(1)
+        src = STATE["src"]
+        if not src:
+            continue
+        for sym in SYMBOLS:
+            st = states[sym]
+            with lock:
+                due = st.ready and st.dirty and time.time() >= st.next_refresh
+            if not due:
+                continue
+            try:
+                n5 = fetch_closed(src, sym, "5m", 6)
+                n15 = fetch_closed(src, sym, "15m", 6)
+                with lock:
+                    st.closed5.update(n5)
+                    st.closed15.update(n15)
+                    recompute(st)
+                    st.dirty = False
+                    st.refresh_fails = 0
+            except Exception as e:
+                with lock:
+                    st.refresh_fails += 1
+                    st.next_refresh = time.time() + min(120, 5 * 2 ** min(st.refresh_fails, 5))
+                log.warning("Candle refresh failed for %s (%s)", sym, type(e).__name__)
+
+
+# ---------------------------------------------------------------------
+# notifications
+# ---------------------------------------------------------------------
+def send_telegram(text):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    for attempt in range(3):
+        try:
+            r = requests.post(
+                "https://api.telegram.org/bot%s/sendMessage" % TELEGRAM_BOT_TOKEN,
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": text}, timeout=8)
+            if r.ok:
+                return
+            log.warning("Telegram HTTP %s: %s", r.status_code, r.text[:150])
+        except Exception as e:
+            log.warning("Telegram send error: %s", type(e).__name__)   # no URL: it holds the token
+        time.sleep(1 + attempt)
+
+
+def send_ntfy(title, text, tags="bell", priority="high"):
+    if not NTFY_TOPIC:
+        return
+    for attempt in range(3):
+        try:
+            r = requests.post("https://ntfy.sh/" + NTFY_TOPIC, data=text.encode("utf-8"),
+                              headers={"Title": title, "Priority": priority, "Tags": tags}, timeout=8)
+            if r.ok:
+                return
+            log.warning("ntfy HTTP %s", r.status_code)
+        except Exception as e:
+            log.warning("ntfy send error: %s", type(e).__name__)
+        time.sleep(1 + attempt)
+
+
+def notify_system(text):
+    threading.Thread(target=send_telegram, args=(text,), daemon=True).start()
+    threading.Thread(target=send_ntfy, args=("Alert bot", text, "gear", "default"), daemon=True).start()
+
+
+def fmt(p):
+    return "{:,.2f}".format(p) if p >= 1000 else "{:,.3f}".format(p)
+
+
+def send_alert(a):
+    now = datetime.now(timezone(timedelta(hours=LOCAL_UTC_OFFSET_HOURS))).strftime("%d %b %H:%M:%S")
+    buy = a["side"] == "BUY"
+    text = "{icon} {side} {sym}\nPrice {price} touched {band} BB ({bv})\n{pos} EMA{e5} 5m ({ema5}) and EMA{e15} 15m ({ema15})\n{t}".format(
+        icon="\U0001F7E2" if buy else "\U0001F534", side=a["side"], sym=a["sym"],
+        price=fmt(a["price"]), band="lower" if buy else "upper", bv=fmt(a["band"]),
+        pos="Above" if buy else "Below", e5=EMA_5M, ema5=fmt(a["ema5"]),
+        e15=EMA_15M, ema15=fmt(a["ema15"]), t=now)
+    log.info("ALERT %s %s @ %s", a["side"], a["sym"], fmt(a["price"]))
+    threading.Thread(target=send_telegram, args=(text,), daemon=True).start()
+    threading.Thread(target=send_ntfy,
+                     args=("%s %s" % (a["side"], a["sym"]), text,
+                           "green_circle" if buy else "red_circle", "urgent"),
+                     daemon=True).start()
+
+
+# ---------------------------------------------------------------------
+# signal logic - runs on every live tick
+# ---------------------------------------------------------------------
+def evaluate(sym, st, price):
+    # safety: only trade-signal when our closed-candle data is current
+    if st.last_k5 != st.b5 - 1 or st.last_k15 != st.b15 - 1 or len(st.tail5) != BB_LENGTH - 1:
+        if not st.dirty:
+            st.dirty = True
+            st.next_refresh = time.time() + 5
+        return None
+
+    a5 = 2.0 / (EMA_5M + 1)
+    a15 = 2.0 / (EMA_15M + 1)
+    ema5 = a5 * price + (1 - a5) * st.ema5          # EMA including the live price
+    ema15 = a15 * price + (1 - a15) * st.ema15
+
+    w = st.tail5 + [price]                           # BB including the live price (same as the chart)
+    mean = sum(w) / len(w)
+    sd = math.sqrt(sum((x - mean) ** 2 for x in w) / len(w))
+    upper = mean + BB_STDDEV * sd
+    lower = mean - BB_STDDEV * sd
+
+    side = None
+    if price <= lower and price > ema5 and price > ema15:
+        side = "BUY"
+    elif price >= upper and price < ema5 and price < ema15:
+        side = "SELL"
+    if side is None:
+        return None
+    if st.alerted.get(side) == st.b5:                # one alert per side per 5m candle
+        return None
+    st.alerted[side] = st.b5
+    return {"side": side, "sym": sym, "price": price,
+            "band": lower if side == "BUY" else upper, "ema5": ema5, "ema15": ema15}
+
+
+def on_tick(sym, price, ts_ms):
+    st = states.get(sym)
+    if st is None:
+        return
+    alert = None
+    with lock:
+        now = time.time()
+        st.last_tick = now
+        STATE["last_tick"] = now
+        if not st.ready:
+            return
+        b5 = ts_ms // MS5
+        b15 = ts_ms // MS15
+        if st.b5 is None:
+            st.b5, st.b15 = b5, b15
+        else:
+            if b5 < st.b5:
+                return                                # late tick from an old candle
+            changed = False
+            if b5 > st.b5:
+                if st.b5 not in st.closed5 and st.last_price is not None:
+                    st.closed5[st.b5] = st.last_price  # stopgap close, REST corrects it
+                st.b5 = b5
+                changed = True
+            if b15 > st.b15:
+                if st.b15 not in st.closed15 and st.last_price is not None:
+                    st.closed15[st.b15] = st.last_price
+                st.b15 = b15
+                changed = True
+            if changed:
+                recompute(st)
+                st.dirty = True
+                st.next_refresh = now + 3
+        st.last_price = price
+        alert = evaluate(sym, st, price)
+    if alert:
+        send_alert(alert)
+
+
+# ---------------------------------------------------------------------
+# live feed
+# ---------------------------------------------------------------------
+def parse_ticks(src, msg):
+    if msg == "pong":
+        return []
+    d = json.loads(msg)
+    out = []
+    if src == "binance":
+        x = d.get("data", d)
+        if x.get("e") == "aggTrade":
+            out.append((x["s"], float(x["p"]), int(x["T"])))
+    else:
+        if d.get("arg", {}).get("channel") == "tickers":
+            for row in d.get("data", []):
+                out.append((row["instId"].replace("-", ""), float(row["last"]), int(row["ts"])))
+    return out
+
+
+def run_feed(src):
+    if src == "binance":
+        streams = "/".join("%s@aggTrade" % s.lower() for s in SYMBOLS)
+        urls = ["wss://stream.binance.com:9443/stream?streams=" + streams,
+                "wss://stream.binance.com:443/stream?streams=" + streams,
+                "wss://data-stream.binance.vision/stream?streams=" + streams]
+    else:
+        urls = ["wss://ws.okx.com:8443/ws/v5/public"]
+
+    for url in urls:
+        flag = {"stop": False, "last": time.time(), "ticks": 0}
+        connected_at = time.time()
+
+        def on_open(ws):
+            log.info("WebSocket connected (%s)", src)
+            if src == "okx":
+                ws.send(json.dumps({"op": "subscribe", "args": [
+                    {"channel": "tickers", "instId": okx_inst(s)} for s in SYMBOLS]}))
+
+                def pinger():
+                    while not flag["stop"]:
+                        time.sleep(20)
+                        try:
+                            ws.send("ping")
+                        except Exception:
+                            break
+                threading.Thread(target=pinger, daemon=True).start()
+
+        def on_message(ws, msg):
+            try:
+                for sym, price, ts in parse_ticks(src, msg):
+                    flag["last"] = time.time()
+                    flag["ticks"] += 1
+                    on_tick(sym, price, ts)
+            except Exception as e:
+                log.warning("Tick handling error: %s", type(e).__name__)
+
+        def on_error(ws, err):
+            log.warning("WebSocket error: %s", type(err).__name__)
+
+        def watchdog(ws):
+            while not flag["stop"]:
+                time.sleep(5)
+                if time.time() - flag["last"] > STALE_FEED_SECONDS:
+                    log.warning("No ticks for %ss - reconnecting", STALE_FEED_SECONDS)
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+                    return
+
+        ws = websocket.WebSocketApp(url, on_open=on_open, on_message=on_message, on_error=on_error)
+        threading.Thread(target=watchdog, args=(ws,), daemon=True).start()
         try:
             ws.run_forever(ping_interval=20, ping_timeout=10)
+        finally:
+            flag["stop"] = True
+        if flag["ticks"] > 0 and time.time() - connected_at > 60:
+            return                                    # was healthy for a while, caller reconnects
+    raise RuntimeError("could not keep a WebSocket connection")
+
+
+# ---------------------------------------------------------------------
+# health endpoint (Render + UptimeRobot)
+# ---------------------------------------------------------------------
+def health_info():
+    now = time.time()
+    with lock:
+        syms = {s: {"ready": states[s].ready,
+                    "secs_since_tick": round(now - states[s].last_tick, 1) if states[s].last_tick else None}
+                for s in SYMBOLS}
+    stale = now - STATE["last_tick"] if STATE["last_tick"] else None
+    ok = (stale is not None and stale < 90) or (now - STATE["start"] < 300)
+    return ok, json.dumps({"ok": ok, "source": STATE["src"], "symbols": syms})
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _reply(self, head_only):
+        ok, body = health_info()
+        data = body.encode()
+        self.send_response(200 if ok else 503)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._reply(False)
+
+    def do_HEAD(self):
+        self._reply(True)
+
+    def log_message(self, *args):
+        pass
+
+
+def serve_health():
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    log.info("[HealthCheck] Listening on port %s", PORT)
+    srv.serve_forever()
+
+
+# ---------------------------------------------------------------------
+# main loop - never exits
+# ---------------------------------------------------------------------
+def main():
+    log.info("Starting: BB(%s, %s)  EMA%s 5m  EMA%s 15m  symbols=%s",
+             BB_LENGTH, BB_STDDEV, EMA_5M, EMA_15M, ",".join(SYMBOLS))
+    threading.Thread(target=serve_health, daemon=True).start()
+    threading.Thread(target=refresher, daemon=True).start()
+
+    idx = 0
+    fails = 0
+    loaded_src = None
+    loaded_at = 0.0
+    announced = None
+    while True:
+        src = SOURCES[idx % len(SOURCES)]
+        started = time.time()
+        try:
+            if src != loaded_src or time.time() - loaded_at > 600:
+                log.info("Loading history from %s ...", src)
+                load_history(src)
+                loaded_src, loaded_at = src, time.time()
+                STATE["src"] = src
+            if announced != src:
+                notify_system("Alert bot online. Data source: %s" % src)
+                announced = src
+            run_feed(src)
         except Exception as e:
-            print(f"[Reconnect] WebSocket dropped: {e}. Reconnecting in 5s...")
-        time.sleep(5)
+            log.warning("Problem with source %s: %s", src, e)
+
+        if time.time() - started > 120:
+            fails = 0
+        else:
+            fails += 1
+        if fails >= 3 and len(SOURCES) > 1:
+            idx += 1
+            fails = 0
+            log.warning("Switching data source to %s", SOURCES[idx % len(SOURCES)])
+        time.sleep(min(60, 3 * fails + 3))
 
 
 if __name__ == "__main__":
