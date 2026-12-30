@@ -34,7 +34,7 @@ STRATEGIES = [
         "tf": "5m",                                     # timeframe of the Bollinger band
         "bb_len": 29,
         "bb_std": 2.0,
-        "emas": [("5m", 153), ("15m", 135)],            # (timeframe, length) - price must be on the right side of ALL
+        "emas": [("5m", 153), ("1h", 135)],            # (timeframe, length) - price must be on the right side of ALL
     },
     {
         "name": "30m",
