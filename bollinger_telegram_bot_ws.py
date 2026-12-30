@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-BB + EMA touch alert bot (v2)
+BB + EMA touch alert bot (v3) - supports several strategies at once
 
-Rules (5m chart):
-  BUY : price above EMA153 (5m) AND above EMA135 (15m) AND price touches lower Bollinger band (29, 2)
-  SELL: price below EMA153 (5m) AND below EMA135 (15m) AND price touches upper Bollinger band (29, 2)
+Every strategy has: a Bollinger band on its own timeframe + one or more EMAs
+(each EMA can be on its own timeframe).
+  BUY : price is above ALL of the strategy's EMAs and touches the lower Bollinger band
+  SELL: price is below ALL of the strategy's EMAs and touches the upper Bollinger band
 
-How it stays fast:  live trade ticks over WebSocket, indicators are updated on every tick.
-How it stays alive: every network call is wrapped, history is retried, and if Binance blocks
-                    this server (HTTP 418/451) the bot switches to OKX data automatically.
+Fast:  live trade ticks over WebSocket, indicators are updated on every tick.
+Alive: every network call is wrapped, history is retried, and if Binance blocks this
+       server (HTTP 418/451) the bot switches to OKX data automatically.
 """
 import os
 import json
@@ -24,21 +25,34 @@ import websocket  # pip package: websocket-client
 
 # =====================================================================
 # SETTINGS - change only this block
+# Allowed timeframes: "5m", "15m", "30m", "1h"
 # =====================================================================
-SYMBOLS = ["BTCUSDT"]
-BB_LENGTH = 29
-BB_STDDEV = 2.0
-EMA_5M = 153            # EMA on the 5m chart
-EMA_15M = 135           # EMA on the 15m chart (trend filter)
-SOURCES = ["binance", "okx"]   # tried in this order, switches automatically on problems
-LOCAL_UTC_OFFSET_HOURS = 5.5   # only for the time shown inside alert messages
+STRATEGIES = [
+    {
+        "name": "5m",
+        "symbols": ["BTCUSDT", "SOLUSDT", "LTCUSDT"],   # remove "SOLUSDT" here if you do not want 5m SOL alerts
+        "tf": "5m",                                     # timeframe of the Bollinger band
+        "bb_len": 29,
+        "bb_std": 2.0,
+        "emas": [("5m", 153), ("15m", 135)],            # (timeframe, length) - price must be on the right side of ALL
+    },
+    {
+        "name": "30m",
+        "symbols": ["SOLUSDT"],
+        "tf": "30m",
+        "bb_len": 16,
+        "bb_std": 2.0,
+        "emas": [("30m", 50)],
+    },
+]
+SOURCES = ["binance", "okx"]    # tried in this order, switches automatically on problems
+LOCAL_UTC_OFFSET_HOURS = 5.5    # only for the time shown inside alert messages
 # =====================================================================
 
-HISTORY_5M = 1000       # candles loaded at start (EMA needs a long warm-up to be exact)
-HISTORY_15M = 600
-STALE_FEED_SECONDS = 30  # no ticks for this long -> reconnect
-MS5 = 5 * 60 * 1000
-MS15 = 15 * 60 * 1000
+STALE_FEED_SECONDS = 30          # no ticks for this long -> reconnect
+TF_MS = {"5m": 5 * 60000, "15m": 15 * 60000, "30m": 30 * 60000, "1h": 60 * 60000}
+OKX_BAR = {"5m": "5m", "15m": "15m", "30m": "30m", "1h": "1H"}
+DEFAULT_HISTORY = {"5m": 1000, "15m": 600, "30m": 400, "1h": 300}
 
 
 def env(*names):
@@ -49,7 +63,7 @@ def env(*names):
     return ""
 
 
-TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN", "BOT_TOKEN", "TELEGRAM_TOKEN")
+TELEGRAM_BOT_TOKEN = env("TELEGRAM_BOT_TOKEN", "TELEGRAM_TOKEN", "BOT_TOKEN")
 TELEGRAM_CHAT_ID = env("TELEGRAM_CHAT_ID", "CHAT_ID")
 NTFY_TOPIC = env("NTFY_TOPIC", "NTFY_CHANNEL")
 PORT = int(os.environ.get("PORT", "10000"))
@@ -60,31 +74,60 @@ log = logging.getLogger("bbbot")
 lock = threading.RLock()
 STATE = {"start": time.time(), "last_tick": 0.0, "src": None}
 
+# ---------------------------------------------------------------------
+# work out what data every symbol needs, from the STRATEGIES settings
+# ---------------------------------------------------------------------
+SYMBOLS = []
+REQ = {}                       # symbol -> timeframe -> {"emas": set of lengths, "tail": closes needed for BB}
+HIST = dict(DEFAULT_HISTORY)   # candles to load per timeframe
+
+
+def _derive():
+    for strat in STRATEGIES:
+        for tf in [strat["tf"]] + [t for t, _ in strat["emas"]]:
+            if tf not in TF_MS:
+                raise ValueError("Unsupported timeframe %r (use: %s)" % (tf, ", ".join(TF_MS)))
+        for sym in strat["symbols"]:
+            if sym not in SYMBOLS:
+                SYMBOLS.append(sym)
+            r = REQ.setdefault(sym, {})
+            t = r.setdefault(strat["tf"], {"emas": set(), "tail": 0})
+            t["tail"] = max(t["tail"], strat["bb_len"] - 1)
+            for tf, length in strat["emas"]:
+                if 3 * length > 1000:
+                    raise ValueError("EMA %d is too long for the 1000-candle history limit (max 333)" % length)
+                r.setdefault(tf, {"emas": set(), "tail": 0})["emas"].add(length)
+                HIST[tf] = min(1000, max(HIST[tf], 4 * length))
+
+
+_derive()
+
 
 # ---------------------------------------------------------------------
 # per-symbol state
 # ---------------------------------------------------------------------
-class SymState:
+class TFState:
     def __init__(self):
-        self.closed5 = {}      # bucket id -> close  (closed 5m candles)
-        self.closed15 = {}
-        self.ema5 = None       # EMA value after the last CLOSED candle
-        self.ema15 = None
-        self.tail5 = []        # last BB_LENGTH-1 closed 5m closes
-        self.last_k5 = None
-        self.last_k15 = None
+        self.closed = {}     # bucket id -> close (closed candles)
+        self.b = None        # bucket id of the candle currently forming
+        self.last_k = None   # bucket id of the last closed candle we hold
+        self.emas = {}       # length -> EMA value after the last CLOSED candle
+        self.tail = []       # last closed closes (for the Bollinger band)
+
+
+class SymState:
+    def __init__(self, sym):
+        self.tf = {tf: TFState() for tf in REQ[sym]}
         self.ready = False
-        self.b5 = None         # bucket id of the candle currently forming
-        self.b15 = None
         self.last_price = None
         self.last_tick = 0.0
-        self.alerted = {}      # side -> 5m bucket where we already alerted
-        self.dirty = False     # needs a REST refresh of recent candles
+        self.alerted = {}        # (strategy name, side) -> bucket where we already alerted
+        self.dirty = set()       # timeframes that need a REST refresh of recent candles
         self.next_refresh = 0.0
         self.refresh_fails = 0
 
 
-states = {s: SymState() for s in SYMBOLS}
+states = {s: SymState(s) for s in SYMBOLS}
 
 
 def ema_last(values, length):
@@ -95,20 +138,18 @@ def ema_last(values, length):
     return e
 
 
-def recompute(st):
-    for d, keep in ((st.closed5, HISTORY_5M), (st.closed15, HISTORY_15M)):
-        if len(d) > keep + 50:
-            for k in sorted(d)[:-keep]:
-                del d[k]
-    k5 = sorted(st.closed5)
-    k15 = sorted(st.closed15)
-    v5 = [st.closed5[k] for k in k5]
-    v15 = [st.closed15[k] for k in k15]
-    st.ema5 = ema_last(v5, EMA_5M)
-    st.ema15 = ema_last(v15, EMA_15M)
-    st.tail5 = v5[-(BB_LENGTH - 1):]
-    st.last_k5 = k5[-1]
-    st.last_k15 = k15[-1]
+def recompute(sym, tfk):
+    t = states[sym].tf[tfk]
+    need = REQ[sym][tfk]
+    keep = HIST[tfk]
+    if len(t.closed) > keep + 50:
+        for k in sorted(t.closed)[:-keep]:
+            del t.closed[k]
+    keys = sorted(t.closed)
+    vals = [t.closed[k] for k in keys]
+    t.emas = {length: ema_last(vals, length) for length in need["emas"]}
+    t.tail = vals[-need["tail"]:] if need["tail"] > 0 else []
+    t.last_k = keys[-1]
 
 
 # ---------------------------------------------------------------------
@@ -119,7 +160,7 @@ BINANCE_REST = ["https://api.binance.com", "https://data-api.binance.vision"]
 
 def http_get(url, params, timeout=10):
     r = requests.get(url, params=params, timeout=timeout,
-                     headers={"User-Agent": "bb-alert-bot/2.0"})
+                     headers={"User-Agent": "bb-alert-bot/3.0"})
     r.raise_for_status()
     return r.json()
 
@@ -130,7 +171,7 @@ def okx_inst(sym):
 
 def fetch_closed(src, sym, tf, limit):
     """Return {bucket_id: close} for CLOSED candles only."""
-    tf_ms = MS5 if tf == "5m" else MS15
+    tf_ms = TF_MS[tf]
     now_ms = int(time.time() * 1000)
     out = {}
     if src == "binance":
@@ -151,7 +192,7 @@ def fetch_closed(src, sym, tf, limit):
         got = 0
         while got < limit + 1:
             n = min(300, limit + 1 - got)
-            params = {"instId": okx_inst(sym), "bar": tf, "limit": n}
+            params = {"instId": okx_inst(sym), "bar": OKX_BAR[tf], "limit": n}
             if after:
                 params["after"] = after
             js = http_get("https://www.okx.com/api/v5/market/candles", params)
@@ -173,20 +214,25 @@ def fetch_closed(src, sym, tf, limit):
 def load_history(src):
     new = {}
     for sym in SYMBOLS:
-        c5 = fetch_closed(src, sym, "5m", HISTORY_5M)
-        c15 = fetch_closed(src, sym, "15m", HISTORY_15M)
-        if len(c5) < 3 * EMA_5M or len(c15) < 3 * EMA_15M:
-            raise RuntimeError("not enough history for %s (%d x 5m, %d x 15m)" % (sym, len(c5), len(c15)))
-        new[sym] = (c5, c15)
+        new[sym] = {}
+        for tfk, need in REQ[sym].items():
+            c = fetch_closed(src, sym, tfk, HIST[tfk])
+            min_needed = max([3 * length for length in need["emas"]] + [need["tail"] + 1])
+            if len(c) < min_needed:
+                raise RuntimeError("not enough history for %s %s (%d candles, need %d)"
+                                   % (sym, tfk, len(c), min_needed))
+            new[sym][tfk] = c
     with lock:
-        for sym, (c5, c15) in new.items():
+        for sym, per_tf in new.items():
             st = states[sym]
-            st.closed5, st.closed15 = c5, c15
-            recompute(st)
-            st.b5 = st.b15 = None
+            for tfk, c in per_tf.items():
+                t = st.tf[tfk]
+                t.closed = c
+                t.b = None
+                recompute(sym, tfk)
             st.last_price = None
             st.alerted = {}
-            st.dirty = False
+            st.dirty = set()
             st.refresh_fails = 0
             st.ready = True
     log.info("History loaded from %s for %s", src, ", ".join(SYMBOLS))
@@ -203,16 +249,16 @@ def refresher():
             st = states[sym]
             with lock:
                 due = st.ready and st.dirty and time.time() >= st.next_refresh
-            if not due:
+                tfs = list(st.dirty) if due else []
+            if not tfs:
                 continue
             try:
-                n5 = fetch_closed(src, sym, "5m", 6)
-                n15 = fetch_closed(src, sym, "15m", 6)
+                got = {tfk: fetch_closed(src, sym, tfk, 6) for tfk in tfs}
                 with lock:
-                    st.closed5.update(n5)
-                    st.closed15.update(n15)
-                    recompute(st)
-                    st.dirty = False
+                    for tfk, n in got.items():
+                        st.tf[tfk].closed.update(n)
+                        recompute(sym, tfk)
+                        st.dirty.discard(tfk)
                     st.refresh_fails = 0
             except Exception as e:
                 with lock:
@@ -267,15 +313,15 @@ def fmt(p):
 def send_alert(a):
     now = datetime.now(timezone(timedelta(hours=LOCAL_UTC_OFFSET_HOURS))).strftime("%d %b %H:%M:%S")
     buy = a["side"] == "BUY"
-    text = "{icon} {side} {sym}\nPrice {price} touched {band} BB ({bv})\n{pos} EMA{e5} 5m ({ema5}) and EMA{e15} 15m ({ema15})\n{t}".format(
-        icon="\U0001F7E2" if buy else "\U0001F534", side=a["side"], sym=a["sym"],
-        price=fmt(a["price"]), band="lower" if buy else "upper", bv=fmt(a["band"]),
-        pos="Above" if buy else "Below", e5=EMA_5M, ema5=fmt(a["ema5"]),
-        e15=EMA_15M, ema15=fmt(a["ema15"]), t=now)
-    log.info("ALERT %s %s @ %s", a["side"], a["sym"], fmt(a["price"]))
+    ema_txt = " and ".join("EMA%d %s (%s)" % (length, tf, fmt(v)) for tf, length, v in a["emas"])
+    text = "%s %s %s (%s)\nPrice %s touched %s BB (%s)\n%s %s\n%s" % (
+        "\U0001F7E2" if buy else "\U0001F534", a["side"], a["sym"], a["tf"],
+        fmt(a["price"]), "lower" if buy else "upper", fmt(a["band"]),
+        "Above" if buy else "Below", ema_txt, now)
+    log.info("ALERT %s %s %s @ %s", a["side"], a["sym"], a["tf"], fmt(a["price"]))
     threading.Thread(target=send_telegram, args=(text,), daemon=True).start()
     threading.Thread(target=send_ntfy,
-                     args=("%s %s" % (a["side"], a["sym"]), text,
+                     args=("%s %s %s" % (a["side"], a["sym"], a["tf"]), text,
                            "green_circle" if buy else "red_circle", "urgent"),
                      daemon=True).start()
 
@@ -283,76 +329,93 @@ def send_alert(a):
 # ---------------------------------------------------------------------
 # signal logic - runs on every live tick
 # ---------------------------------------------------------------------
-def evaluate(sym, st, price):
-    # safety: only trade-signal when our closed-candle data is current
-    if st.last_k5 != st.b5 - 1 or st.last_k15 != st.b15 - 1 or len(st.tail5) != BB_LENGTH - 1:
-        if not st.dirty:
-            st.dirty = True
-            st.next_refresh = time.time() + 5
+def evaluate(sym, st, price, strat):
+    tfk = strat["tf"]
+    used = {tfk} | {tf for tf, _ in strat["emas"]}
+
+    # safety: only signal when our closed-candle data is current for every timeframe used
+    ok = True
+    for x in used:
+        t = st.tf[x]
+        if t.b is None or t.last_k != t.b - 1:
+            ok = False
+            if x not in st.dirty:
+                if not st.dirty:
+                    st.next_refresh = time.time() + 5
+                st.dirty.add(x)
+    if not ok:
         return None
 
-    a5 = 2.0 / (EMA_5M + 1)
-    a15 = 2.0 / (EMA_15M + 1)
-    ema5 = a5 * price + (1 - a5) * st.ema5          # EMA including the live price
-    ema15 = a15 * price + (1 - a15) * st.ema15
+    n = strat["bb_len"]
+    tail = st.tf[tfk].tail[-(n - 1):] if n > 1 else []
+    if len(tail) != n - 1:
+        return None
 
-    w = st.tail5 + [price]                           # BB including the live price (same as the chart)
+    live = []
+    for etf, length in strat["emas"]:
+        a = 2.0 / (length + 1)
+        live.append((etf, length, a * price + (1 - a) * st.tf[etf].emas[length]))   # EMA incl. live price
+
+    w = tail + [price]                               # BB including the live price (same as the chart)
     mean = sum(w) / len(w)
     sd = math.sqrt(sum((x - mean) ** 2 for x in w) / len(w))
-    upper = mean + BB_STDDEV * sd
-    lower = mean - BB_STDDEV * sd
+    upper = mean + strat["bb_std"] * sd
+    lower = mean - strat["bb_std"] * sd
 
     side = None
-    if price <= lower and price > ema5 and price > ema15:
+    if price <= lower and all(price > v for _, _, v in live):
         side = "BUY"
-    elif price >= upper and price < ema5 and price < ema15:
+    elif price >= upper and all(price < v for _, _, v in live):
         side = "SELL"
     if side is None:
         return None
-    if st.alerted.get(side) == st.b5:                # one alert per side per 5m candle
+
+    key = (strat["name"], side)
+    bucket = st.tf[tfk].b
+    if st.alerted.get(key) == bucket:                # one alert per side per candle
         return None
-    st.alerted[side] = st.b5
-    return {"side": side, "sym": sym, "price": price,
-            "band": lower if side == "BUY" else upper, "ema5": ema5, "ema15": ema15}
+    st.alerted[key] = bucket
+    return {"side": side, "sym": sym, "tf": tfk, "price": price,
+            "band": lower if side == "BUY" else upper, "emas": live}
 
 
 def on_tick(sym, price, ts_ms):
     st = states.get(sym)
     if st is None:
         return
-    alert = None
+    alerts = []
     with lock:
         now = time.time()
         st.last_tick = now
         STATE["last_tick"] = now
         if not st.ready:
             return
-        b5 = ts_ms // MS5
-        b15 = ts_ms // MS15
-        if st.b5 is None:
-            st.b5, st.b15 = b5, b15
-        else:
-            if b5 < st.b5:
+        changed = []
+        for tfk, t in st.tf.items():
+            b = ts_ms // TF_MS[tfk]
+            if t.b is None:
+                t.b = b
+                continue
+            if b < t.b:
                 return                                # late tick from an old candle
-            changed = False
-            if b5 > st.b5:
-                if st.b5 not in st.closed5 and st.last_price is not None:
-                    st.closed5[st.b5] = st.last_price  # stopgap close, REST corrects it
-                st.b5 = b5
-                changed = True
-            if b15 > st.b15:
-                if st.b15 not in st.closed15 and st.last_price is not None:
-                    st.closed15[st.b15] = st.last_price
-                st.b15 = b15
-                changed = True
-            if changed:
-                recompute(st)
-                st.dirty = True
-                st.next_refresh = now + 3
+            if b > t.b:
+                if t.b not in t.closed and st.last_price is not None:
+                    t.closed[t.b] = st.last_price      # stopgap close, REST corrects it
+                t.b = b
+                changed.append(tfk)
+        for tfk in changed:
+            recompute(sym, tfk)
+            st.dirty.add(tfk)
+        if changed:
+            st.next_refresh = now + 3
         st.last_price = price
-        alert = evaluate(sym, st, price)
-    if alert:
-        send_alert(alert)
+        for strat in STRATEGIES:
+            if sym in strat["symbols"]:
+                a = evaluate(sym, st, price, strat)
+                if a:
+                    alerts.append(a)
+    for a in alerts:
+        send_alert(a)
 
 
 # ---------------------------------------------------------------------
@@ -480,9 +543,17 @@ def serve_health():
 # ---------------------------------------------------------------------
 # main loop - never exits
 # ---------------------------------------------------------------------
+def describe():
+    lines = []
+    for s in STRATEGIES:
+        lines.append("%s: %s | BB(%s,%s) on %s | %s" % (
+            s["name"], ",".join(s["symbols"]), s["bb_len"], s["bb_std"], s["tf"],
+            " + ".join("EMA%d %s" % (length, tf) for tf, length in s["emas"])))
+    return "\n".join(lines)
+
+
 def main():
-    log.info("Starting: BB(%s, %s)  EMA%s 5m  EMA%s 15m  symbols=%s",
-             BB_LENGTH, BB_STDDEV, EMA_5M, EMA_15M, ",".join(SYMBOLS))
+    log.info("Starting with strategies:\n%s", describe())
     threading.Thread(target=serve_health, daemon=True).start()
     threading.Thread(target=refresher, daemon=True).start()
 
@@ -501,7 +572,7 @@ def main():
                 loaded_src, loaded_at = src, time.time()
                 STATE["src"] = src
             if announced != src:
-                notify_system("Alert bot online. Data source: %s" % src)
+                notify_system("Alert bot online. Data source: %s\n%s" % (src, describe()))
                 announced = src
             run_feed(src)
         except Exception as e:
