@@ -30,7 +30,7 @@ import websocket  # pip package: websocket-client
 STRATEGIES = [
     {
         "name": "5m",
-        "symbols": ["BTCUSDT", "SOLUSDT", "LTCUSDT"],   # remove "SOLUSDT" here if you do not want 5m SOL alerts
+        "symbols": ["BTCUSDT"],   # remove "SOLUSDT" here if you do not want 5m SOL alerts
         "tf": "5m",                                     # timeframe of the Bollinger band
         "bb_len": 29,
         "bb_std": 2.0,
